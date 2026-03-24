@@ -2,177 +2,196 @@ import os
 import warnings
 import pickle
 import numpy as np
-from config import *    
+from config import *
 from music21 import *
 from tqdm import trange
 from copy import deepcopy
 from model import build_model
 from samplings import gamma_sampling
 from loader import get_filenames, convert_files
-from tensorflow.python.keras.utils.np_utils import to_categorical
 
-# use cpu
+# force CPU-only and suppress TF warnings
 os.environ['CUDA_VISIBLE_DEVICES'] = '-1'
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
 warnings.filterwarnings("ignore")
 
-# Load chord types
-with open(CHORD_TYPES_PATH, "rb") as filepath:
-    chord_types = pickle.load(filepath)
+# Load chord types once
+with open(CHORD_TYPES_PATH, "rb") as fp:
+    chord_types = pickle.load(fp)
 
-def generate_chord(chord_model, melody_data, beat_data, key_data, segment_length=SEGMENT_LENGTH, rhythm_gamma=RHYTHM_DENSITY, chord_per_bar=CHORD_PER_BAR):
+# Inférence pas à pas (Autoregressive)
+# On ne peut pas "batcher" comme avant car chaque accord dépend du précédent généré
+INFER_BATCH_SIZE = 1
 
-    chord_data = []
+def generate_chord(chord_model, melody_data, beat_data, key_data,
+                   segment_length=SEGMENT_LENGTH, rhythm_gamma=RHYTHM_DENSITY,
+                   chord_per_bar=CHORD_PER_BAR):
 
-    # Process each melody sequence in the corpus
-    for idx, song_melody in enumerate(melody_data):
+    chord_types_dict = {chord_types[i]: i for i in range(len(chord_types))}
+    # Mapping inverse si besoin (pas utilisé ici pour la prédiction)
 
-        # Load the corresponding beat sequence
-        song_melody = segment_length*[0] + song_melody + segment_length*[0]
-        song_beat = segment_length*[0] + beat_data[idx] + segment_length*[0]
-        song_key = segment_length*[0] + key_data[idx] + segment_length*[0]
-        song_chord  = segment_length*[0]
-        
-        # Predict each pair
-        for idx in range(segment_length, len(song_melody)-segment_length):
-            
-            # Create input data
-            melody_left = song_melody[idx-segment_length:idx]
-            melody_right = song_melody[idx:idx+segment_length][::-1]
-            beat_left = song_beat[idx-segment_length:idx]
-            beat_right = song_beat[idx:idx+segment_length][::-1]
-            key_left = song_key[idx-segment_length:idx]
-            key_right = song_key[idx:idx+segment_length][::-1]
-            chord_left = song_chord[idx-segment_length:idx]
-            
-            # One-hot vectorization
-            melody_left = to_categorical(melody_left, num_classes=128)
-            melody_right = to_categorical(melody_right, num_classes=128)
-            beat_left = to_categorical(beat_left, num_classes=5)
-            beat_right = to_categorical(beat_right, num_classes=5)
-            key_left = to_categorical(key_left, num_classes=16)
-            key_right = to_categorical(key_right, num_classes=16)
-            condition_left = np.concatenate((beat_left, key_left), axis=-1)
-            condition_right = np.concatenate((beat_right, key_right), axis=-1)
-            chord_left = to_categorical(chord_left, num_classes=len(chord_types))
+    chord_data_list = []
 
-            # expand dimension
-            melody_left = np.expand_dims(melody_left, axis=0)
-            melody_right = np.expand_dims(melody_right, axis=0)
-            condition_left = np.expand_dims(condition_left, axis=0)
-            condition_right = np.expand_dims(condition_right, axis=0)
-            chord_left = np.expand_dims(chord_left, axis=0)
-            
-            # Predict the next chord
-            prediction = chord_model.predict(x=[melody_left, melody_right, condition_left, condition_right, chord_left])[0]
+    for song_idx, song_melody in enumerate(melody_data):
+        # Prepare inputs (Integer integers, not One-Hot)
+        padded_melody = segment_length*[0] + song_melody + segment_length*[0]
+        padded_beat   = segment_length*[0] + beat_data[song_idx]   + segment_length*[0]
+        padded_key    = segment_length*[0] + key_data[song_idx]    + segment_length*[0]
 
-            if song_melody[idx]!=0 and song_beat[idx]==4:
-                prediction = gamma_sampling(prediction, [[0]], [1], return_probs=True)
+        # Output buffer (start with zeros/rests)
+        # Assuming 0 is 'R' or the padding index.
+        # Check chord_types order ideally, but usually 0 is generic.
+        song_chord    = segment_length * [0]
 
-            # Tuning rhythm density
+        n_steps = len(padded_melody) - 2*segment_length
+
+        # On itère pas à pas
+        for t in trange(segment_length, len(padded_melody)-segment_length,
+                        desc=f"Song {song_idx+1} [{n_steps} steps]"):
+
+            # Context Indices
+            left_start, left_end = t-segment_length, t
+            right_start, right_end = t, t+segment_length
+
+            # --- PREPARE INPUTS (Indices) ---
+            # 1. Melody
+            p_mel_l = np.array([padded_melody[left_start:left_end]], dtype=np.uint8)
+            p_mel_r = np.array([padded_melody[right_start:right_end][::-1]], dtype=np.uint8) # Reverse future
+
+            # 2. Beat
+            p_beat_l = np.array([padded_beat[left_start:left_end]], dtype=np.uint8)
+            p_beat_r = np.array([padded_beat[right_start:right_end][::-1]], dtype=np.uint8)
+
+            # 3. Key
+            p_key_l = np.array([padded_key[left_start:left_end]], dtype=np.uint8)
+            p_key_r = np.array([padded_key[right_start:right_end][::-1]], dtype=np.uint8)
+
+            # 4. Chord History
+            # IMPORTANT: C'est ici que l'autoregressivité joue.
+            # On prend les 'segment_length' derniers accords générés
+            hist_chord = song_chord[-segment_length:]
+            p_chord_l = np.array([hist_chord], dtype=np.uint16)
+
+            # --- MODEL PREDICION ---
+
+            inputs = {
+                "input_melody_left": p_mel_l,
+                "input_melody_right": p_mel_r,
+                "input_beat_left": p_beat_l,
+                "input_beat_right": p_beat_r,
+                "input_key_left": p_key_l,
+                "input_key_right": p_key_r,
+                "input_chord_left": p_chord_l
+            }
+
+            pred_probs = chord_model.predict(inputs, verbose=0)[0] # Shape (num_chords,)
+
+            # --- SAMPLING STRATEGY ---
+            prev_chord_idx = song_chord[-1]
+            current_beat = padded_beat[t]
+
             if chord_per_bar:
-                if song_beat[idx]==4 and (song_melody[idx]!=song_melody[idx-1] or song_beat[idx]!=song_beat[idx-1]) and not (idx==segment_length and song_melody[idx]==0):
-                    prediction = gamma_sampling(prediction, [[song_chord[-1]]], [1], return_probs=True)
-                
-                else:
-                    prediction = gamma_sampling(prediction, [[song_chord[-1]]], [0], return_probs=True)
-
+                # Force change only on downbeat (beat 4 in some encoding? or 1?)
+                # Assuming standard music21: beat strength 1.0 -> 4 int conversion
+                gamma = 1 if current_beat == 4 and prev_chord_idx != song_chord[-1] else 0
             else:
-                prediction = gamma_sampling(prediction, [[song_chord[-1]]], [rhythm_gamma], return_probs=True)
+                gamma = rhythm_gamma
 
-            cho_idx = np.argmax(prediction, axis=-1)
-            song_chord.append(cho_idx)
-        
-        # Remove the leading padding 
-        chord_data.append(song_chord[segment_length:])
+            # Applying sampling constraints
+            tuned_probs = gamma_sampling(pred_probs, [[prev_chord_idx]], [gamma], return_probs=True)
 
-    return chord_data
+            # Greedy choice (argmax) or probabilistic sample?
+            # Usually argmax for stability unless temperature is needed.
+            chosen_chord_idx = np.argmax(tuned_probs)
 
+            song_chord.append(chosen_chord_idx)
+
+        chord_data_list.append(song_chord[segment_length:])
+
+    return chord_data_list
 
 def watermark(score, filename, water_mark=WATER_MARK):
-
-    # Add water mark
     if water_mark:
-        
         score.metadata = metadata.Metadata()
         score.metadata.title = filename
         score.metadata.composer = 'harmonized by AutoHarmonizer'
-    
     return score
 
+def export_music(score, beat_data, chord_data, filename,
+                 repeat_chord=REPEAT_CHORD, outputs_path=OUTPUTS_PATH,
+                 water_mark=WATER_MARK):
 
-def export_music(score, beat_data, chord_data, filename, repeat_chord=REPEAT_CHORD, outputs_path=OUTPUTS_PATH, water_mark=WATER_MARK):
-
-    # Convert to music
     harmony_list = []
     offset = 0.0
-    filename = os.path.basename(filename)
-    filename = '.'.join(filename.split('.')[:-1])
+    base = os.path.basename(filename)
+    stem = '.'.join(base.split('.')[:-1])
 
-    for idx, song_chord in enumerate(chord_data):
-        song_chord = [chord_types[int(cho_idx)] for cho_idx in song_chord]
-        song_beat = beat_data[idx]
-        pre_chord = None
-        
-        for t_idx, cho in enumerate(song_chord):
-            cho = cho.replace('N.C.', 'R')
-            cho = cho.replace('bpedal', '-pedal')
-            if cho != 'R' and (pre_chord != cho or (repeat_chord and t_idx!=0 and song_beat[t_idx]==4 and song_beat[t_idx-1]!=4)):
-                chord_symbol= harmony.ChordSymbol(cho)
-                chord_symbol = chord_symbol
-                chord_symbol.offset = offset
-                harmony_list.append(chord_symbol)
+    for idx, song_ch in enumerate(chord_data):
+        # Convert indices back to chord names
+        labels = [chord_types[int(c)].replace('N.C.', 'R').replace('bpedal', '-pedal') for c in song_ch]
+        pre = None
+        for t, lbl in enumerate(labels):
+            if lbl != 'R' and (lbl != pre or (repeat_chord and beat_data[idx][t] == 4)):
+                cs = harmony.ChordSymbol(lbl)
+                cs.offset = offset
+                harmony_list.append(cs)
             offset += 0.25
-            pre_chord = cho
+            pre = lbl
 
-    h_idx=  0
-    new_score = []
-    offset_list = []
-
+    new_measures = []
+    offsets = []
+    h_idx = 0
     for m in score:
         if isinstance(m, stream.Measure):
             new_m = deepcopy(m)
-            m_list = []
-            offset_list.append(m.offset)
-            for n in new_m:
-                if not isinstance(n, harmony.ChordSymbol):
-                    if h_idx<len(harmony_list) and n.offset+m.offset>=harmony_list[h_idx].offset:
-                        harmony_list[h_idx].offset -= m.offset
-                        m_list.append(harmony_list[h_idx])
-                        h_idx += 1
-                    m_list.append(n)
+            offsets.append(m.offset)
+            elems = []
+            for el in new_m:
+                while h_idx < len(harmony_list) and el.offset + m.offset >= harmony_list[h_idx].offset:
+                    harmony_list[h_idx].offset -= m.offset
+                    elems.append(harmony_list[h_idx])
+                    h_idx += 1
+                elems.append(el)
+            new_m.elements = elems
+            new_measures.append(new_m)
 
-            new_m.elements = m_list
-            new_score.append(new_m)
+    final_score = stream.Score(new_measures)
+    for i, m in enumerate(final_score):
+        m.offset = offsets[i]
 
-    # Convert to score
-    score = stream.Score(new_score)
-    for m_idx, m in enumerate(score):
-        m.offset = offset_list[m_idx]
     if water_mark:
-        score = watermark(score, filename)
-    score.write('mxl', fp=outputs_path+'/'+filename+'.mxl')
+        final_score = watermark(final_score, stem)
 
+    output_file = f"{outputs_path}/{stem}.mxl"
+    final_score.write('mxl', fp=output_file)
+    print(f"Exported to {output_file}")
 
 if __name__ == "__main__":
+    print("Loading Inputs...")
+    files = get_filenames(input_dir=INPUTS_PATH)
+    if not files:
+        print("No files found in inputs/")
+        exit()
 
-    # Load data from 'inputs'
-    filenames = get_filenames(input_dir=INPUTS_PATH)
-    data_corpus = convert_files(filenames, fromDataset=False)
+    data = convert_files(files, fromDataset=False)
 
-    # Build harmonic rhythm and chord model
-    model = build_model(SEGMENT_LENGTH, RNN_SIZE, NUM_LAYERS, DROPOUT, WEIGHTS_PATH, training=False)
-    
-    # Process each melody sequence
-    for idx in trange(len(data_corpus)):
-        
-        melody_data = data_corpus[idx][0]
-        beat_data = data_corpus[idx][1]
-        key_data = data_corpus[idx][2]
-        score = data_corpus[idx][3]
-        filename = data_corpus[idx][4]
+    print("Loading Model...")
+    # Weights are loaded inside build_model if path is provided
+    model = build_model(SEGMENT_LENGTH, RNN_SIZE, NUM_LAYERS, DROPOUT,
+                        weights_path=WEIGHTS_PATH, training=False)
 
-        # Generate harmonic rhythm and chord data
-        chord_data = generate_chord(model, melody_data, beat_data, key_data)
-        
-        # Export music file
-        export_music(score, beat_data, chord_data, filename)
+    print("Generating harmony...")
+    for md, bd, kd, score_obj, fname in data:
+        print(f"Processing {os.path.basename(fname)}...")
+        chords = generate_chord(model, md, bd, kd)
+
+        # DEBUG: Analyse des accords générés pour la première chanson
+        unique_chords = np.unique([c for song in chords for c in song])
+        print(f"DEBUG: Unique Indices Predicted: {unique_chords}")
+
+        # Convert indices to readable labels to check if only 'R'
+        labels_sample = [chord_types[int(c)] for song in chords for c in song if chord_types[int(c)] != 'R']
+        print(f"DEBUG: Sample chords (excluding 'R'): {labels_sample[:20]}")
+        print(f"DEBUG: Total 'R' (Rest) vs Total Indices: {sum(1 for song in chords for c in song if chord_types[int(c)] == 'R')} / {sum(len(s) for s in chords)}")
+
+        export_music(score_obj, bd, chords, fname)
